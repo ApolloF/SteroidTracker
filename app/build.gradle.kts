@@ -20,10 +20,35 @@ android {
         applicationId = "com.apollof.protocoltracker"
         minSdk = 26
         targetSdk = 36
-        versionCode = 21
+        versionCode = 25
         // The tag without the "v" (CI checks it): "0.5.0" for v0.5.0, "0.5.1-beta.1" for a pre-release.
-        versionName = "0.5.1"
+        versionName = "1.0.0-rc.3"
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    flavorDimensions += "distribution"
+    productFlavors {
+        // GitHub, F-Droid and Obtainium: every preset, no proprietary dependency, always fully unlocked.
+        create("foss") {
+            dimension = "distribution"
+            buildConfigField("String", "MONETIZATION", "\"none\"")
+        }
+        // Google Play: reviewed preset allowlist, neutral labels, no USE_EXACT_ALARM, optional Pro unlock.
+        create("play") {
+            dimension = "distribution"
+            /**
+             * Owner decision pending: -Pplay.idSuffix=.play gives Play its own app id. With a suffix both builds can be
+             * installed side by side, but moving between them needs backup and restore. Without one (the default) both
+             * ship as com.apollof.protocoltracker with the same key, so a user can move between channels by update.
+             */
+            providers.gradleProperty("play.idSuffix").orNull?.takeIf { it.isNotBlank() }?.let { applicationIdSuffix = it }
+            // none | paid_listing | unlock (-Pplay.monetization=...): unlock sells a one-time Pro unlock in the app.
+            val monetization = providers.gradleProperty("play.monetization").orNull ?: "unlock"
+            require(monetization in setOf("none", "paid_listing", "unlock")) { "play.monetization must be none, paid_listing or unlock, not $monetization" }
+            buildConfigField("String", "MONETIZATION", "\"$monetization\"")
+            // Launcher label (-Pplay.label=...); see app/src/play/res/values/strings.xml.
+            resValue("string", "play_label", providers.gradleProperty("play.label").orNull ?: "ProtocolTracker")
+        }
     }
 
     signingConfigs {
@@ -58,6 +83,7 @@ android {
     buildFeatures {
         compose = true
         buildConfig = true
+        resValues = true
     }
     testOptions {
         unitTests.isIncludeAndroidResources = true
@@ -66,8 +92,12 @@ android {
             it.jvmArgs("--add-exports=java.base/jdk.internal.access=ALL-UNNAMED", "--add-opens=java.base/java.io=ALL-UNNAMED")
             // One JVM per test class: Robolectric apps in one JVM share background work and settings files.
             it.forkEvery = 1
-            // Local runs may use several test JVMs (-Ptest.forks=N); CI leaves the default of one.
-            providers.gradleProperty("test.forks").orNull?.toIntOrNull()?.let { n -> it.maxParallelForks = n }
+            // Local runs use a test JVM per four cores, at most four (each Robolectric JVM holds about 1 GB; six ran a
+            // 32 GB PC out of memory). CI keeps one: parallel suites on a runner missed their 30 s waits.
+            // -Ptest.forks=N overrides both.
+            it.maxParallelForks = providers.gradleProperty("test.forks").orNull?.toIntOrNull()
+                ?: if (providers.environmentVariable("CI").isPresent) 1
+                else (Runtime.getRuntime().availableProcessors() / 4).coerceIn(1, 4)
             // Design-review screenshots: ./gradlew :app:testDebugUnitTest --tests '*ScreenshotTest' -Pscreenshots.dir=<folder>
             providers.gradleProperty("screenshots.dir").orNull?.let { dir -> it.systemProperty("screenshots.dir", dir) }
         }
@@ -95,6 +125,8 @@ dependencies {
     implementation(libs.work.runtime)
     implementation(libs.glance.appwidget)
     implementation(libs.glance.material3)
+    // Play only: the Pro unlock. GPL-3.0 section 7 permission in LICENSE-EXCEPTION; foss has no proprietary dependency.
+    "playImplementation"(libs.play.billing)
     debugImplementation(libs.compose.ui.tooling)
     debugImplementation(libs.compose.ui.test.manifest)
 
@@ -114,4 +146,10 @@ dependencies {
     androidTestImplementation(libs.androidx.test.rules)
     androidTestImplementation(libs.espresso.core)
     androidTestImplementation(libs.kotlin.test)
+}
+
+// The flavours' Robolectric suites never run at the same time: side by side on a CI runner they doubled the load,
+// and screens missed their 30 s waits in random tests.
+tasks.matching { it.name.startsWith("testPlay") && it.name.endsWith("UnitTest") }.configureEach {
+    mustRunAfter(tasks.matching { it.name.startsWith("testFoss") && it.name.endsWith("UnitTest") })
 }

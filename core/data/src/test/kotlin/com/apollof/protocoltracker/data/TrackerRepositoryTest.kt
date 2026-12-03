@@ -1,10 +1,12 @@
 package com.apollof.protocoltracker.data
 
+import com.apollof.protocoltracker.domain.schedule.ExtraDose
 import com.apollof.protocoltracker.domain.schedule.IntervalAnchors
 import com.apollof.protocoltracker.domain.schedule.TakenDose
 import androidx.test.core.app.ApplicationProvider
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import com.apollof.protocoltracker.data.db.TrackerDatabase
+import com.apollof.protocoltracker.domain.io.ImportResult
 import com.apollof.protocoltracker.domain.model.Amount
 import com.apollof.protocoltracker.domain.model.DaySlot
 import com.apollof.protocoltracker.domain.model.DoseBasis
@@ -20,6 +22,8 @@ import com.apollof.protocoltracker.domain.model.PlanItem
 import com.apollof.protocoltracker.domain.model.Schedule
 import com.apollof.protocoltracker.domain.model.SiteWrite
 import com.apollof.protocoltracker.domain.model.Timing
+import com.apollof.protocoltracker.domain.pk.PLAY_PRESET_IDS
+import com.apollof.protocoltracker.domain.pk.PresetChannel
 import com.apollof.protocoltracker.domain.pk.Presets
 import com.apollof.protocoltracker.domain.schedule.AgendaStatus
 import com.apollof.protocoltracker.domain.schedule.buildDay
@@ -76,6 +80,36 @@ class TrackerRepositoryTest {
         val all = repo.compounds.first()
         assertEquals(Presets.all.size, all.size)
         assertEquals("My test C", all.first { it.id == edited.id }.commonName)
+    }
+
+    @Test
+    fun playSeedsOnlyItsPresetsWithPlayNames() = runTest {
+        TrackerRepository(db, clock = { now }, presetChannel = PresetChannel.PLAY).seedPresets()
+        val all = repo.compounds.first()
+        assertEquals(PLAY_PRESET_IDS.map { "preset:$it" }.toSet(), all.map { it.id }.toSet())
+        assertEquals("", all.first { it.id == "preset:test-enan" }.commonName)
+        assertEquals("hCG", all.first { it.id == "preset:hcg" }.commonName)
+    }
+
+    @Test
+    fun playKeepsPresetsFromAnotherBuild() = runTest {
+        repo.seedPresets()
+        val play = TrackerRepository(db, clock = { now }, presetChannel = PresetChannel.PLAY)
+        play.seedPresets()
+        val all = repo.compounds.first()
+        assertEquals(Presets.all.size, all.size)
+        val tren = all.first { it.id == "preset:tren-enan" }
+        assertTrue(!tren.archived)
+        assertEquals(Presets.byId("preset:tren-enan")!!.pk, tren.pk)
+    }
+
+    @Test
+    fun playStoresAnImportedPresetItDoesNotSeedWithPlayNames() = runTest {
+        val play = TrackerRepository(db, clock = { now }, presetChannel = PresetChannel.PLAY)
+        play.seedPresets()
+        play.applyImport(ImportResult(listOf(Presets.byId("preset:oxandrolone")!!), emptyList(), emptyList(), emptyList(), 0, emptyList()))
+        val oxandrolone = repo.compounds.first().first { it.id == "preset:oxandrolone" }
+        assertEquals("", oxandrolone.commonName)
     }
 
     @Test
@@ -198,7 +232,7 @@ class TrackerRepositoryTest {
     }
 
     @Test
-    fun anchorsHoldOnlyTakenScheduledDoses() = runTest {
+    fun anchorsHoldTakenScheduledAndUnscheduledDoses() = runTest {
         repo.seedPresets(); repo.savePhase(phase); repo.saveItem(item)
         val occs = occurrences(listOf(phase), listOf(item), Instant.parse("2026-09-21T00:00:00Z"), Instant.parse("2026-09-25T00:00:00Z"), ZoneOffset.UTC, IntervalAnchors.NONE)
         repo.logOccurrence(occs[0], LogStatus.TAKEN, takenAt = now)
@@ -206,7 +240,8 @@ class TrackerRepositoryTest {
         repo.logUnscheduled(repo.compounds.first().first { it.id == item.compoundId }, Amount(10.0, DoseUnit.MG), Formulation(), now)
         val expected = listOf(TakenDose(item.id, occs[0].key, now))
         assertEquals(expected, repo.anchorsNow().forItem(item.id))
-        assertEquals(IntervalAnchors(expected), repo.anchors.first())
+        assertEquals(listOf(now), repo.anchorsNow().extrasFor(item.compoundId))
+        assertEquals(IntervalAnchors(expected, listOf(ExtraDose(item.compoundId, now))), repo.anchors.first())
     }
 
     @Test

@@ -19,8 +19,12 @@ import com.apollof.protocoltracker.domain.model.Phase
 import com.apollof.protocoltracker.domain.model.PlanItem
 import com.apollof.protocoltracker.domain.model.Protocol
 import com.apollof.protocoltracker.domain.model.SiteWrite
+import com.apollof.protocoltracker.domain.pk.PresetChannel
 import com.apollof.protocoltracker.domain.pk.PresetMigration
+import com.apollof.protocoltracker.domain.pk.allows
+import com.apollof.protocoltracker.domain.pk.present
 import com.apollof.protocoltracker.domain.pk.Presets
+import com.apollof.protocoltracker.domain.schedule.ExtraDose
 import com.apollof.protocoltracker.domain.schedule.IntervalAnchors
 import com.apollof.protocoltracker.domain.schedule.Occurrence
 import com.apollof.protocoltracker.domain.schedule.TakenDose
@@ -38,6 +42,8 @@ class TrackerRepository(
     private val db: TrackerDatabase,
     /** The zone exact-time logs of earlier versions are matched in ([rekeyExactTimeLogs]). */
     private val zone: () -> ZoneId = ZoneId::systemDefault,
+    /** Which presets [seedPresets] adds and how they are named; the flavour decides (AppContainer). */
+    private val presetChannel: PresetChannel = PresetChannel.FOSS,
     private val clock: () -> Instant = Instant::now,
 ) {
     val compounds: Flow<List<Compound>> = db.compounds().observeAll().map { list -> list.map { it.toDomain() } }
@@ -52,13 +58,15 @@ class TrackerRepository(
 
     val protocol: Flow<Protocol> = combine(phases, items, compounds) { p, i, c -> Protocol(p, i, c.associateBy { it.id }) }
 
-    /** Every taken scheduled dose, for re-anchoring interval schedules. */
+    /** Every taken dose, for re-anchoring interval schedules. */
     val anchors: Flow<IntervalAnchors> = db.logs().observeTaken().map(::toAnchors)
 
     suspend fun anchorsNow(): IntervalAnchors = toAnchors(db.logs().getTaken())
 
-    private fun toAnchors(rows: List<TakenDoseRow>) =
-        IntervalAnchors(rows.map { TakenDose(it.planItemId, it.occurrenceKey, Instant.ofEpochMilli(it.takenAtMs)) })
+    private fun toAnchors(rows: List<TakenDoseRow>) = IntervalAnchors(
+        rows.mapNotNull { TakenDose(it.planItemId ?: return@mapNotNull null, it.occurrenceKey ?: return@mapNotNull null, Instant.ofEpochMilli(it.takenAtMs)) },
+        rows.filter { it.occurrenceKey == null }.map { ExtraDose(it.compoundId, Instant.ofEpochMilli(it.takenAtMs)) },
+    )
 
     fun logsSince(from: Instant): Flow<List<DoseLog>> =
         db.logs().observeSince(from.toEpochMilli()).map { list -> list.map { it.toDomain() } }
@@ -85,10 +93,13 @@ class TrackerRepository(
      */
     suspend fun seedPresets() = db.withTransaction {
         val existing = db.compounds().getAll().associateBy { it.id }
-        val changed = Presets.all.mapNotNull { preset ->
+        val changed = Presets.all.mapNotNull { base ->
+            val preset = presetChannel.present(base)
             val current = existing[preset.id]?.toDomain()
             when {
-                current == null -> preset
+                // Only the channel's presets are added. One already stored (a restored backup from another build) is
+                // the user's: it stays, shown and refreshed like any other.
+                current == null -> preset.takeIf { presetChannel.allows(it.id) }
                 current.edited || !current.isPreset -> PresetMigration.upgrade(current.id, current.pk)
                     .takeIf { it != current.pk }?.let { current.copy(pk = it) }
                 current.copy(archived = false) != preset -> preset.copy(archived = current.archived)
@@ -299,7 +310,7 @@ class TrackerRepository(
 
     /** Merges a legacy import. IDs are source-derived, so repeating an import updates in place. */
     suspend fun applyImport(result: ImportResult) = db.withTransaction {
-        db.compounds().upsert(result.compounds.map { it.toEntity() })
+        db.compounds().upsert(result.compounds.map { presetChannel.present(it).toEntity() })
         db.phases().upsert(result.phases.map { it.toEntity() })
         db.items().upsert(result.items.map { it.toEntity() })
         db.logs().upsert(result.logs.map { it.toEntity() })
