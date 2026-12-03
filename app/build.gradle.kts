@@ -14,7 +14,11 @@ fun signingValue(key: String): String? = keystoreProps.getProperty(key) ?: Syste
 
 android {
     namespace = "com.apollof.protocoltracker"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 1
+        }
+    }
 
     defaultConfig {
         applicationId = "com.apollof.protocoltracker"
